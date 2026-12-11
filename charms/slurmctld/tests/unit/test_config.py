@@ -55,24 +55,13 @@ class TestConfigData:
         ),
     )
     def test_enable_configless_always_forced_true(self, slurm_conf_parameters: str) -> None:
-        """`enable_configless` is always enabled, regardless of the operator override.
-
-        Failure mode: an override either disables `enable_configless` outright or
-        replaces the charm-managed `SlurmctldParameters` set without mentioning it.
-        Either way configless mode is lost, compute nodes can no longer fetch
-        `slurm.conf` from the controller, and the charm source documents this as
-        cluster corruption.
-        """
+        """Test `enable_configless` is always enabled, regardless of the operator override."""
         config = make_config(slurm_conf_parameters=slurm_conf_parameters)
 
         assert config.slurm_conf_parameters.slurmctld_parameters["enable_configless"] is True
 
     def test_enable_configless_preserves_other_parameters(self) -> None:
-        """Injecting `enable_configless` keeps the operator's other parameters intact.
-
-        Failure mode: the charm clobbers the whole `SlurmctldParameters` set while
-        forcing `enable_configless`, silently dropping operator configuration.
-        """
+        """Test injecting `enable_configless` keeps the operator's other parameters intact."""
         config = make_config(slurm_conf_parameters="SlurmctldParameters=idle_on_node_suspend=True")
 
         parameters = config.slurm_conf_parameters.slurmctld_parameters
@@ -80,12 +69,7 @@ class TestConfigData:
         assert parameters["enable_configless"] is True
 
     def test_cgroup_override_defaults_are_applied(self) -> None:
-        """The charm's default cgroup constraints are applied on top of the override.
-
-        Failure mode: an override that only sets a subset of cgroup options
-        wipes the required defaults (`ConstrainCores`, `ConstrainRAMSpace`,
-        etc.), leaving `cgroup.conf` under-constrained.
-        """
+        """Test the charm's default cgroup constraints are applied on top of the override."""
         config = make_config(cgroup_parameters="ConstrainDevices=yes")
 
         assert config.cgroup_parameters.constrain_devices is True
@@ -110,11 +94,6 @@ class TestConfigData:
         ),
     )
     def test_load_invalid_config(self, overrides: dict, expected: str) -> None:
-        """A malformed configuration override is rejected, not applied.
-
-        Failure mode: a typo'd directive is accepted and written to `cgroup.conf`
-        or the overrides include file, preventing `slurmctld` from starting on the
-        next service restart.
-        """
+        """Test a malformed configuration override is rejected, not applied."""
         with pytest.raises(ValidationError, match=expected):
             make_config(**overrides)

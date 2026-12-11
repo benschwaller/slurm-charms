@@ -23,10 +23,10 @@ from unittest.mock import call
 
 import ops
 import pytest
+from charm import SlurmctldCharm
 from charmed_slurm_oci_runtime_interface import OCIRuntimeDisconnectedEvent, OCIRuntimeReadyEvent
 from charmed_slurm_slurmctld_interface import AUTH_KEY_LABEL, JWT_KEY_LABEL
 from charmlibs import apt
-from conftest import EXAMPLE_KEY_ENTRY, patch_slurmctld_active
 from constants import (
     CLUSTER_NAME_PREFIX,
     HA_MOUNT_LOCATION,
@@ -57,6 +57,8 @@ SLURM_CONF = Path("/etc/slurm/slurm.conf")
 GRES_CONF = Path("/etc/slurm/gres.conf")
 JWT_KEY_FILE = Path("/etc/slurm/jwt_hs256.key")
 BASE_INCLUDES = ["slurm.conf.accounting", "slurm.conf.profiling", "slurm.conf.overrides"]
+# A valid `slurm.jwks` key entry: exactly one key, as expected after key rotation completes.
+EXAMPLE_KEY_ENTRY = {"keys": [{"alg": "HS256", "kty": "oct", "kid": "0", "k": "xyz123=="}]}
 
 
 @pytest.fixture
@@ -67,6 +69,18 @@ def smtp_relation():
         interface="smtp",
         remote_app_name="smtp-integrator",
     )
+
+
+def patch_slurmctld_active(
+    manager: testing.Manager[SlurmctldCharm], mocker: MockerFixture
+) -> None:
+    """Patch the `slurmctld` manager so the unit reports installed, active, and key-ready.
+
+    This is the state the charm must be in before `check_slurmctld` reports `ActiveStatus`.
+    """
+    mocker.patch.object(manager.charm.slurmctld, "is_installed", return_value=True)
+    mocker.patch.object(manager.charm.slurmctld.service, "is_active", return_value=True)
+    mocker.patch.object(manager.charm.slurmctld.key, "get", return_value=EXAMPLE_KEY_ENTRY)
 
 
 @pytest.mark.parametrize(
@@ -218,11 +232,7 @@ class TestSlurmctldCharm:
     def test_on_slurmd_node_departed_delete_failure_blocks_and_defers(
         self, mock_charm, mocker: MockerFixture, leader
     ) -> None:
-        """Test that a failed node deletion blocks the unit and defers the event.
-
-        Failure mode: the departure is silently dropped and the node remains
-        registered in Slurm, poisoning scheduling.
-        """
+        """Test `_on_slurmd_node_departed` defers the event and blocks the unit when deleting the departing node fails."""
         integration = testing.Relation(
             endpoint=SLURMD_INTEGRATION_NAME,
             interface="slurmd",
@@ -476,13 +486,7 @@ class TestSlurmctldCharm:
     def test_on_smtp_data_available_reinitializes_damaged_config(
         self, mock_charm, mocker: MockerFixture, leader, peer_integration, damaged_content
     ) -> None:
-        """Test that a damaged `slurm-mail.conf` is reinitialized on SMTP data update.
-
-        Failure mode: a corrupted configuration file (e.g. truncated by a
-        crash) is missing the required `slurm-send-mail` section, and SMTP
-        notifications silently never recover because the charm cannot
-        update a section that does not exist.
-        """
+        """Test `_on_smtp_data_available` reinitializes a damaged `slurm-mail.conf` missing the `slurm-send-mail` section."""
         password = "password%1234"
         secret = testing.Secret({"password": password}, owner="app")
         smtp_data = {
@@ -527,19 +531,16 @@ class TestSlurmctldCharm:
     def test_on_smtp_relation_broken_scale_down_skips_mail_uninstall(
         self, mock_charm, mocker: MockerFixture, leader, smtp_relation, peer_integration
     ) -> None:
-        """Mail is not uninstalled when the relation breaks due to this unit scaling down.
-
-        In an HA deployment `/etc/slurm` is a symlink to shared storage, so
-        cleanup by a departing unit would remove `mail_prog` from the
-        `slurm.conf` that the remaining units still need. Failure mode: the
-        departing unit runs the full uninstall path during scale-down.
-        """
+        """Test `_on_smtp_relation_departed` skips mail uninstall when the local unit itself is scaling down."""
         with mock_charm(
             mock_charm.on.relation_broken(smtp_relation),
             testing.State(leader=leader, relations={smtp_relation, peer_integration}),
         ) as manager:
             patch_slurmctld_active(manager, mocker)
             mock_remove = mocker.patch.object(apt, "remove_package")
+            # In an HA deployment `/etc/slurm` is a symlink to shared storage, so
+            # cleanup by a departing unit would remove `mail_prog` from the
+            # `slurm.conf` that the remaining units still need.
             # Scenario cannot express the local unit as the departing unit of a
             # relation (`JUJU_DEPARTING_UNIT` is always remote), so drive the
             # handler directly with the local unit, as Juju does during scale-down.
@@ -556,14 +557,7 @@ class TestControllerPeer:
     def test_cluster_name_survives_restart_signal_update(
         self, mock_charm, peer_integration
     ) -> None:
-        """A restart-signal-only peer databag update preserves the cluster name.
-
-        `signal_slurmctld_restart` calls `update_controller_peer_app_data`
-        with `cluster_name=None` on every reconfigure. Failure mode: a `None`
-        cluster name overwrites the existing value, which the charm source
-        documents as unrecoverable corruption of the controller's
-        `StateSaveLocation` data.
-        """
+        """Test a restart-signal-only peer databag update preserves the existing cluster name."""
         with mock_charm(
             mock_charm.on.update_status(),
             testing.State(leader=True, relations={peer_integration}),
@@ -580,12 +574,7 @@ class TestControllerPeer:
     def test_peer_connected_does_not_overwrite_existing_cluster_name(
         self, mock_charm, peer_integration
     ) -> None:
-        """Re-emitting the peer connected event leaves an existing cluster name alone.
-
-        Failure mode: a second `relation-created` (for example, from a
-        re-deployment or peer churn) overwrites the cluster name, corrupting
-        the controller's `StateSaveLocation` data.
-        """
+        """Test re-emitting the peer connected event leaves an existing cluster name alone."""
         state = mock_charm.run(
             mock_charm.on.relation_created(peer_integration),
             testing.State(
@@ -610,12 +599,7 @@ class TestControllerPeer:
     def test_restart_signal_restarts_non_leader_only(
         self, mock_charm, mocker: MockerFixture, fs: FakeFilesystem, leader
     ) -> None:
-        """A restart signal restarts `slurmctld` on non-leader units only.
-
-        The leader restarts its own service as part of `_reconfigure`;
-        non-leaders act on the signal. Failure mode: backup controllers
-        never pick up `slurm.conf` changes, or the leader restarts twice.
-        """
+        """Test a restart signal restarts `slurmctld` on non-leader units only."""
         fs.add_mount_point(HA_MOUNT_LOCATION)
         hostname = socket.gethostname().split(".")[0]
         fs.create_file(SLURM_CONF, contents=f"clustername=charmed-hpc\nslurmctldhost={hostname}\n")
@@ -664,13 +648,7 @@ class TestOnStart:
         proctrack,
         task_plugin,
     ) -> None:
-        """The leader writes a complete, valid `slurm.conf` on first boot.
-
-        Failure mode: `slurm.conf` is missing required directives (cluster
-        name, controller port, configless mode) or selects plugins that cannot
-        run in the deployment environment, preventing `slurmctld` from
-        starting.
-        """
+        """Test the leader writes a complete, valid `slurm.conf` on first boot."""
         mocker.patch("charm.is_container", return_value=container)
 
         with mock_charm(
@@ -700,13 +678,7 @@ class TestOnStart:
     def test_on_start_preserves_existing_config_on_reboot(
         self, mock_charm, mocker: MockerFixture, peer_integration, fs: FakeFilesystem
     ) -> None:
-        """An existing `slurm.conf` and `gres.conf` are left untouched on re-run.
-
-        The start hook executes again after a reboot of the underlying
-        instance. Failure mode: the handler regenerates `slurm.conf`, wiping
-        partition, accounting, and profiling includes that were assembled
-        after the first boot.
-        """
+        """Test `_on_start` leaves existing `slurm.conf` and `gres.conf` untouched when the hook re-runs after a reboot."""
         existing_slurm_conf = (
             "clustername=charmed-hpc\ninclude=slurm.conf.accounting slurm.conf.compute\n"
         )
@@ -730,12 +702,7 @@ class TestOnStart:
     def test_on_start_failure_blocks_and_defers(
         self, mock_charm, mocker: MockerFixture, peer_integration
     ) -> None:
-        """A `SlurmOpsError` during start blocks the unit and defers the event.
-
-        Failure mode: the start failure is swallowed or the event is not
-        deferred, leaving the unit stuck in a non-running state with no
-        retry and no operator-visible status.
-        """
+        """Test `_on_start` defers the event and blocks the unit when starting `slurmctld` fails."""
         with mock_charm(
             mock_charm.on.start(),
             testing.State(leader=True, relations={peer_integration}),
@@ -757,12 +724,7 @@ class TestOnStart:
     def test_on_start_non_leader_does_not_write_config(
         self, mock_charm, mocker: MockerFixture, peer_integration, fs: FakeFilesystem
     ) -> None:
-        """A non-leader unit never writes `slurm.conf`; it only starts the service.
-
-        Failure mode: a non-leader writes its own `slurm.conf`, diverging
-        from the leader's copy and corrupting the controller list that
-        dictates primary/backup ordering.
-        """
+        """Test a non-leader unit starts the service without writing `slurm.conf`."""
         hostname = socket.gethostname().split(".")[0]
         existing_slurm_conf = f"clustername=charmed-hpc\nslurmctldhost={hostname}\n"
         fs.create_file(SLURM_CONF, contents=existing_slurm_conf)
@@ -818,12 +780,7 @@ class TestOnStart:
         missing,
         expected_message,
     ) -> None:
-        """A non-leader reports exactly which prerequisite it is waiting for.
-
-        Failure mode: a newly added controller unit waits forever with a
-        generic status, leaving the operator without a clue which handoff
-        from the leader is missing.
-        """
+        """Test a non-leader reports exactly which prerequisite it is waiting for before starting."""
         fs.add_mount_point(HA_MOUNT_LOCATION)
         hostname = socket.gethostname().split(".")[0]
 
@@ -855,11 +812,7 @@ class TestOnStart:
     def test_on_start_non_leader_blocks_without_shared_state(
         self, mock_charm, mocker: MockerFixture, peer_integration
     ) -> None:
-        """A non-leader refuses to start without the HA shared state filesystem.
-
-        Failure mode: a backup controller starts with unshared state,
-        silently diverging from the primary's checkpoint data.
-        """
+        """Test a non-leader blocks without the HA shared state filesystem."""
         with mock_charm(
             mock_charm.on.start(),
             testing.State(leader=False, relations={peer_integration}),
@@ -919,13 +872,7 @@ class TestSlurmIncludes:
         base_slurm_conf,
         slurmd_integration,
     ) -> None:
-        """Repeated `slurmd` ready events converge to a single partition include.
-
-        `relation-changed` fires many times in a real deployment. Failure
-        mode: `Include slurm.conf.<partition>` lines accumulate in
-        `slurm.conf` on every event, and duplicate partition definitions
-        prevent `slurmctld` from starting.
-        """
+        """Test repeated `slurmd` ready events keep a single partition include in `slurm.conf`."""
         state = testing.State(
             leader=True,
             relations={slurmd_integration, peer_integration},
@@ -950,11 +897,7 @@ class TestSlurmIncludes:
         base_slurm_conf,
         slurmd_integration,
     ) -> None:
-        """Disconnecting `slurmd` removes the partition include entry and file.
-
-        Failure mode: a stale `Include` line pointing at a deleted file makes
-        `scontrol reconfigure` fail, blocking reconfiguration cluster-wide.
-        """
+        """Test disconnecting `slurmd` removes the partition include entry and its file."""
         state = testing.State(
             leader=True,
             relations={slurmd_integration, peer_integration},
@@ -980,12 +923,7 @@ class TestSlurmIncludes:
         base_slurm_conf,
         slurmdbd_integration,
     ) -> None:
-        """Repeated `slurmdbd` ready events keep a single profiling include.
-
-        `_on_start` already lists `slurm.conf.profiling` in `slurm.conf`.
-        Failure mode: `_on_slurmdbd_ready` prepends it again on every event,
-        duplicating the include line in `slurm.conf`.
-        """
+        """Test repeated `slurmdbd` ready events keep a single profiling include in `slurm.conf`."""
         state = testing.State(leader=True, relations={slurmdbd_integration, peer_integration})
 
         for _ in range(2):
@@ -1006,11 +944,7 @@ class TestSlurmIncludes:
         base_slurm_conf,
         slurmdbd_integration,
     ) -> None:
-        """Disconnecting `slurmdbd` removes the profiling include from `slurm.conf`.
-
-        Failure mode: profiling configuration referencing a removed database
-        left in `slurm.conf`, breaking accounting on the next restart.
-        """
+        """Test disconnecting `slurmdbd` removes the profiling include from `slurm.conf`."""
         state = testing.State(leader=True, relations={slurmdbd_integration, peer_integration})
 
         with mock_charm(mock_charm.on.relation_changed(slurmdbd_integration), state) as manager:
@@ -1035,12 +969,7 @@ class TestUnitStatus:
     def test_status_blocked_takes_precedence_over_waiting(
         self, mock_charm, mocker: MockerFixture
     ) -> None:
-        """A unit without `slurmctld` installed reports `BlockedStatus` even if nothing else is ready.
-
-        Failure mode: the precedence order changes and the unit reports
-        `WaitingStatus` for a unit that has no `slurmctld` installed, hiding
-        the real problem from operators.
-        """
+        """Test a unit without `slurmctld` installed reports `BlockedStatus` even if nothing else is ready."""
         with mock_charm(mock_charm.on.update_status(), testing.State(leader=True)) as manager:
             mocker.patch.object(manager.charm.slurmctld, "is_installed", return_value=False)
             state = manager.run()
@@ -1050,12 +979,7 @@ class TestUnitStatus:
         )
 
     def test_status_waiting_for_cluster_name(self, mock_charm, mocker: MockerFixture) -> None:
-        """An installed unit without peer data waits for the cluster name.
-
-        Failure mode: the unit reports `ActiveStatus` or a misleading status
-        before the cluster identity is established, masking a startup
-        deadlock.
-        """
+        """Test an installed unit without peer data waits for the cluster name."""
         with mock_charm(mock_charm.on.update_status(), testing.State(leader=True)) as manager:
             mocker.patch.object(manager.charm.slurmctld, "is_installed", return_value=True)
             state = manager.run()
@@ -1065,12 +989,7 @@ class TestUnitStatus:
     def test_status_waiting_when_service_inactive(
         self, mock_charm, mocker: MockerFixture, peer_integration
     ) -> None:
-        """A unit whose `slurmctld` service is down waits for it to start.
-
-        Failure mode: an inactive `slurmctld` service is reported as
-        `ActiveStatus`, hiding an outage from operators and integration
-        tests.
-        """
+        """Test a unit whose `slurmctld` service is down waits for it to start."""
         with mock_charm(
             mock_charm.on.update_status(),
             testing.State(leader=True, relations={peer_integration}),
@@ -1095,12 +1014,7 @@ class TestUnitStatus:
     def test_status_waiting_on_auth_key_state(
         self, mock_charm, mocker: MockerFixture, peer_integration, key_entry, expected_message
     ) -> None:
-        """The unit stays in `WaitingStatus` while the auth key is empty or mid-rotation.
-
-        Failure mode: a unit with zero keys or a half-finished key rotation
-        reports `ActiveStatus`, so a broken or in-progress rotation is never
-        surfaced and never completes.
-        """
+        """Test the unit stays in `WaitingStatus` while the auth key is empty or mid-rotation."""
         with mock_charm(
             mock_charm.on.update_status(),
             testing.State(leader=True, relations={peer_integration}),
@@ -1129,12 +1043,7 @@ class TestReconfigure:
     def test_reconfigure_restarts_before_scontrol_reconfigure(
         self, mock_charm, mocker: MockerFixture, ha_peer_integration, fs: FakeFilesystem
     ) -> None:
-        """`slurmctld` is restarted before `scontrol reconfigure` runs.
-
-        The handler's docstring records the failure mode of getting this
-        backwards: `scontrol reconfigure` fails with "Slurm backup controller
-        in standby mode" when a backup is being promoted to primary.
-        """
+        """Test `slurmctld` is restarted before `scontrol reconfigure` runs."""
         fs.create_file(SLURM_CONF, contents="clustername=charmed-hpc\n")
 
         with mock_charm(
@@ -1145,17 +1054,15 @@ class TestReconfigure:
             mock_reconfigure = mocker.patch.object(manager.charm.slurmctld, "reconfigure")
             manager.run()
 
+        # The restart must happen first: `scontrol reconfigure` fails with
+        # "Slurm backup controller in standby mode" when a backup is being
+        # promoted to primary.
         assert mock_reconfigure.call_args_list == [call(restart=True), call()]
 
     def test_reconfigure_noop_when_slurmctld_not_ready(
         self, mock_charm, mocker: MockerFixture, ha_peer_integration, fs: FakeFilesystem
     ) -> None:
-        """`_reconfigure` does nothing while `slurmctld` is not running.
-
-        Failure mode: reconfiguration is attempted on a stopped service,
-        restarting it out of order and leaving the cluster in an
-        inconsistent state.
-        """
+        """Test `_reconfigure` does nothing while the `slurmctld` service is not running."""
         fs.create_file(SLURM_CONF, contents="clustername=charmed-hpc\n")
 
         with mock_charm(
@@ -1172,12 +1079,7 @@ class TestReconfigure:
     def test_reconfigure_restart_failure_blocks(
         self, mock_charm, mocker: MockerFixture, ha_peer_integration, fs: FakeFilesystem
     ) -> None:
-        """A failed service restart during reconfiguration blocks the unit.
-
-        Failure mode: the restart failure is swallowed and `scontrol
-        reconfigure` proceeds against a dead service, or peers are signalled
-        to restart a service that never came back up.
-        """
+        """Test `_reconfigure` blocks the unit without signalling peers when the service restart fails."""
         fs.create_file(SLURM_CONF, contents="clustername=charmed-hpc\n")
 
         with mock_charm(
@@ -1200,11 +1102,7 @@ class TestReconfigure:
     def test_reconfigure_scontrol_failure_blocks(
         self, mock_charm, mocker: MockerFixture, ha_peer_integration, fs: FakeFilesystem
     ) -> None:
-        """A failed `scontrol reconfigure` blocks the unit.
-
-        Failure mode: the configuration failure is swallowed, leaving
-        `slurm.conf` changes unapplied while the unit reports healthy.
-        """
+        """Test `_reconfigure` blocks the unit when `scontrol reconfigure` fails."""
         fs.create_file(SLURM_CONF, contents="clustername=charmed-hpc\n")
 
         with mock_charm(
@@ -1240,12 +1138,7 @@ class TestOnInstall:
     def test_on_install_generates_keys_when_no_secrets_exist(
         self, mock_charm, mocker: MockerFixture, leader
     ) -> None:
-        """The leader generates and publishes both keys when no secrets exist.
-
-        Failure mode: keys are not created and `slurmctld` cannot start, or a
-        non-leader generates keys, racing the leader and clobbering the
-        cluster's auth material.
-        """
+        """Test the leader generates and publishes both keys on install when no secrets exist."""
         with mock_charm(mock_charm.on.install(), testing.State(leader=leader)) as manager:
             mocker.patch.object(manager.charm.slurmctld, "install")
             mocker.patch.object(manager.charm.slurmctld, "version", return_value="24.05.2")
@@ -1273,12 +1166,7 @@ class TestOnInstall:
     def test_on_install_restores_missing_key_file_from_secret(
         self, mock_charm, mocker: MockerFixture
     ) -> None:
-        """An existing secret is the source of truth: a missing key file is restored, not regenerated.
-
-        Failure mode: a new leader regenerates keys instead of restoring
-        them, invalidating the cluster's auth material shared with every
-        other Slurm service.
-        """
+        """Test `_on_install` restores a missing key file from the existing secret rather than regenerating keys."""
         jwt_secret = testing.Secret({"key": "restored-jwt"}, owner="app", label=JWT_KEY_LABEL)
         auth_secret = testing.Secret(
             {"key": "restored-auth", "keyid": "keyid-1"}, owner="app", label=AUTH_KEY_LABEL
@@ -1302,12 +1190,7 @@ class TestOnInstall:
         mock_key_generate.assert_not_called()
 
     def test_on_install_failure_blocks_and_defers(self, mock_charm, mocker: MockerFixture) -> None:
-        """A `SlurmOpsError` during install blocks the unit and defers the event.
-
-        Failure mode: an install failure is swallowed or never retried,
-        leaving the unit in a non-running state with no operator-visible
-        status.
-        """
+        """Test `_on_install` defers the event and blocks the unit when installing `slurmctld` fails."""
         with mock_charm(mock_charm.on.install(), testing.State(leader=True)) as manager:
             mocker.patch.object(
                 manager.charm.slurmctld, "install", side_effect=SlurmOpsError("install failed")
@@ -1331,11 +1214,7 @@ class TestKeyRotation:
         ),
     )
     def test_rotate_key_action_fails_on_non_leader(self, mock_charm, action, name) -> None:
-        """Key rotation is rejected on non-leader units.
-
-        Failure mode: a non-leader rotates keys, desynchronizing the
-        cluster's auth material from the Juju secret.
-        """
+        """Test key rotation actions are rejected on non-leader units."""
         with pytest.raises(testing.ActionFailed) as exec_info:
             mock_charm.run(mock_charm.on.action(action), testing.State(leader=False))
 
@@ -1344,11 +1223,7 @@ class TestKeyRotation:
     def test_rotate_auth_key_apply_failure_fails_action(
         self, mock_charm, mocker: MockerFixture
     ) -> None:
-        """A failure applying the new key fails the action with an operator-visible message.
-
-        Failure mode: the key file is left inconsistent with the Juju
-        secret while the action reports success.
-        """
+        """Test the rotate-auth-key action fails with an operator-visible message when applying the new key fails."""
         with mock_charm(
             mock_charm.on.action("rotate-auth-key"), testing.State(leader=True)
         ) as manager:
@@ -1372,11 +1247,7 @@ class TestKeyRotation:
     def test_rotate_auth_key_publish_failure_fails_action(
         self, mock_charm, mocker: MockerFixture, peer_integration
     ) -> None:
-        """A failure publishing the new key secret fails the action.
-
-        Failure mode: the key file is rotated but the Juju secret is not,
-        so peer units never receive the new key and authentication breaks.
-        """
+        """Test the rotate-auth-key action fails when publishing the new key secret fails."""
         with mock_charm(
             mock_charm.on.action("rotate-auth-key"),
             testing.State(leader=True, relations={peer_integration}),
@@ -1400,13 +1271,7 @@ class TestKeyRotation:
     def test_on_secret_remove_auth_key_keeps_latest_key(
         self, mock_charm, mocker: MockerFixture, peer_integration
     ) -> None:
-        """Removing an old auth key revision after rotation keeps only the latest key.
-
-        This is the completion step of key rotation: the old revision is
-        only removed once a newer one exists. Failure mode: the old key is
-        never cleaned up and the unit stays in `WaitingStatus` ("rotation
-        in progress") forever.
-        """
+        """Test removing an old auth key revision after rotation keeps only the latest key."""
         auth_secret = testing.Secret(
             {"key": "auth-key", "keyid": "keyid-1"}, owner="app", label=AUTH_KEY_LABEL
         )
@@ -1443,11 +1308,7 @@ class TestKeyRotation:
         mock_keep.assert_called_once()
 
     def test_on_secret_remove_jwt_key_is_ignored(self, mock_charm, mocker: MockerFixture) -> None:
-        """Removing a JWT key revision does not trigger auth key cleanup.
-
-        Failure mode: JWT rotation triggers `keep_latest_key` on the auth
-        key mid-rotation, breaking cluster authentication.
-        """
+        """Test removing a JWT key revision does not trigger auth key cleanup."""
         jwt_secret = testing.Secret({"key": "jwt-key"}, owner="app", label=JWT_KEY_LABEL)
         with mock_charm(
             mock_charm.on.secret_remove(jwt_secret, revision=1),
@@ -1469,11 +1330,7 @@ class TestKeyRotation:
     def test_on_secret_changed_label_filter(
         self, mock_charm, mocker: MockerFixture, label, expected_tracked
     ) -> None:
-        """Only auth/JWT secret changes refresh the tracked revision.
-
-        Failure mode: every secret change forces revision tracking,
-        breaking the secret-remove bookkeeping that key rotation relies on.
-        """
+        """Test only auth and JWT secret changes refresh the tracked revision."""
         secret = testing.Secret(
             tracked_content={"key": "old-key"},
             latest_content={"key": "new-key"},

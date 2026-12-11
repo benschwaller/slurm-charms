@@ -143,12 +143,7 @@ class TestSlurmctldHAMountRequest:
     """Unit tests for the HA mount request and error handling paths."""
 
     def test_ha_mount_provider_connected_requests_mount(self, mock_charm) -> None:
-        """Connecting a mount provider requests the HA shared state location.
-
-        Failure mode: the mount request is never written to the integration,
-        so the filesystem provider never mounts the shared state location and
-        HA never becomes available.
-        """
+        """Test connecting a mount provider requests the HA shared state location."""
         rel = testing.SubordinateRelation(
             endpoint=HA_MOUNT_INTEGRATION_NAME,
             interface=MOUNT_INTEGRATION_INTERFACE,
@@ -167,12 +162,7 @@ class TestSlurmctldHAMountRequest:
     def test_ha_mounted_defers_when_slurm_conf_missing(
         self, mock_charm, fs: FakeFilesystem
     ) -> None:
-        """The mounted event is deferred until the leader has written `slurm.conf`.
-
-        Failure mode: migration proceeds before the leader's configuration
-        exists, symlinking an incomplete `/etc/slurm` and losing the
-        controller configuration.
-        """
+        """Test the mounted event is deferred until the leader has written `slurm.conf`."""
         rel = testing.SubordinateRelation(
             endpoint=HA_MOUNT_INTEGRATION_NAME,
             interface=MOUNT_INTEGRATION_INTERFACE,
@@ -190,12 +180,7 @@ class TestSlurmctldHAMountRequest:
     def test_ha_rsync_failure_defers_and_keeps_service_running(
         self, mock_charm, mocker: MockerFixture, fs: FakeFilesystem
     ) -> None:
-        """A failed `StateSaveLocation` migration defers the event and leaves the service running.
-
-        Failure mode: an rsync failure crashes the handler or stops
-        `slurmctld` without retrying, leaving the controller down with no
-        retry scheduled.
-        """
+        """Test a failed `StateSaveLocation` migration defers the event and leaves the service running."""
         mock_subprocess_run = mocker.patch("subprocess.run")
         mock_subprocess_run.side_effect = CalledProcessError(1, "rsync")
 

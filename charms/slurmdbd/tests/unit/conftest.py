@@ -31,15 +31,6 @@ def peer_integration() -> testing.PeerRelation:
     )
 
 
-def patch_slurmdbd_active(manager: testing.Manager[SlurmdbdCharm], mocker: MockerFixture) -> None:
-    """Patch the `slurmdbd` manager so the unit reports installed and active.
-
-    This is the state the charm must be in before `check_slurmdbd` reports `ActiveStatus`.
-    """
-    mocker.patch.object(manager.charm.slurmdbd, "is_installed", return_value=True)
-    mocker.patch.object(manager.charm.slurmdbd.service, "is_active", return_value=True)
-
-
 @pytest.fixture(scope="function")
 def mock_ctx() -> testing.Context[SlurmdbdCharm]:
     """Mock `SlurmdbdCharm` context."""
@@ -62,9 +53,3 @@ def mock_charm(
     mocker.patch("shutil.chown")  # User/group `slurm` doesn't exist on host.
     mocker.patch("subprocess.run")
     return mock_ctx
-
-
-@pytest.fixture(scope="function", params=(True, False), ids=("success", "failure"))
-def succeed(request: pytest.FixtureRequest) -> bool:
-    """Parameterize a test to succeed and fail."""
-    return request.param

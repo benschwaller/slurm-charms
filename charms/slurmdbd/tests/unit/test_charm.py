@@ -19,14 +19,15 @@ import json
 
 import ops
 import pytest
+from charm import SlurmdbdCharm
 from charmed_hpc_libs.errors import SystemdError
 from charmed_slurm_slurmctld_interface import JWT_KEY_LABEL
 from charmed_slurm_slurmdbd_interface import AUTH_KEY_LABEL
-from conftest import patch_slurmdbd_active
 from constants import (
     DATABASE_INTEGRATION_NAME,
     SLURM_ACCT_DATABASE_NAME,
     SLURMDBD_INTEGRATION_NAME,
+    SLURMDBD_PORT,
 )
 from ops import testing
 from pytest_mock import MockerFixture
@@ -58,6 +59,30 @@ def jwt_key_secret() -> testing.Secret:
     )
 
 
+def database_integration(endpoints: str = "10.0.0.1:3306") -> testing.Relation:
+    """Build the `database` integration as the `mysql` application publishes it."""
+    return testing.Relation(
+        endpoint=DATABASE_INTEGRATION_NAME,
+        interface="mysql_client",
+        remote_app_name="mysql",
+        remote_app_data={
+            "database": SLURM_ACCT_DATABASE_NAME,
+            "endpoints": endpoints,
+            "username": EXAMPLE_DATABASE_USERNAME,
+            "password": EXAMPLE_DATABASE_PASSWORD,
+        },
+    )
+
+
+def patch_slurmdbd_active(manager: testing.Manager[SlurmdbdCharm], mocker: MockerFixture) -> None:
+    """Patch the `slurmdbd` manager so the unit reports installed and active.
+
+    This is the state the charm must be in before `check_slurmdbd` reports `ActiveStatus`.
+    """
+    mocker.patch.object(manager.charm.slurmdbd, "is_installed", return_value=True)
+    mocker.patch.object(manager.charm.slurmdbd.service, "is_active", return_value=True)
+
+
 @pytest.mark.parametrize(
     "leader",
     (
@@ -68,46 +93,59 @@ def jwt_key_secret() -> testing.Secret:
 class TestSlurmdbdCharm:
     """Unit tests for the `slurmdbd` charmed operator."""
 
-    @pytest.mark.parametrize(
-        "mock_install,expected",
-        (
-            pytest.param(
-                None,
-                ops.BlockedStatus("Waiting for integrations: [`slurmctld`, `database`]"),
-                id="success",
-            ),
-            pytest.param(
-                SlurmOpsError("install failed"),
-                ops.BlockedStatus(
-                    "Failed to install `slurmdbd`. See `juju debug-log` for details."
-                ),
-                id="fail",
-            ),
-        ),
-    )
-    def test_on_install(
-        self,
-        mock_charm,
-        mocker: MockerFixture,
-        mock_install,
-        leader,
-        expected,
-    ) -> None:
-        """Test the `_on_install` event handler."""
+    def test_on_install_success(self, mock_charm, mocker: MockerFixture, leader) -> None:
+        """Test `_on_install` stops and disables `slurmdbd` and leaves the unit waiting for integrations."""
         with mock_charm(mock_charm.on.install(), testing.State(leader=leader)) as manager:
             slurmdbd = manager.charm.slurmdbd
-            mocker.patch.object(slurmdbd, "install", side_effect=mock_install)
-            mocker.patch.object(slurmdbd, "is_installed")
+            mocker.patch.object(slurmdbd, "install")
+            mocker.patch.object(slurmdbd, "is_installed", return_value=True)
             mocker.patch.object(slurmdbd, "version", return_value="24.05.2-1")
-            mocker.patch.object(slurmdbd.service, "stop")
-            mocker.patch.object(slurmdbd.service, "disable")
+            mock_stop = mocker.patch.object(slurmdbd.service, "stop")
+            mock_disable = mocker.patch.object(slurmdbd.service, "disable")
             mocker.patch.object(slurmdbd.service, "is_active", return_value=False)
 
             state = manager.run()
 
         if leader:
-            assert state.unit_status == expected
+            assert state.workload_version == "24.05.2-1"
+            assert state.opened_ports == frozenset(
+                {testing.TCPPort(port=SLURMDBD_PORT, protocol="tcp")}
+            )
+            mock_stop.assert_called_once()
+            mock_disable.assert_called_once()
+            assert state.unit_status == ops.BlockedStatus(
+                "Waiting for integrations: [`slurmctld`, `database`]"
+            )
         else:
+            mock_stop.assert_not_called()
+            mock_disable.assert_not_called()
+            assert state.unit_status == ops.BlockedStatus(
+                "`slurmdbd` high-availability is not supported. Scale down application"
+            )
+
+    def test_on_install_failure(self, mock_charm, mocker: MockerFixture, leader) -> None:
+        """Test `_on_install` defers and leaves the unit blocked when installing `slurmdbd` fails."""
+        with mock_charm(mock_charm.on.install(), testing.State(leader=leader)) as manager:
+            slurmdbd = manager.charm.slurmdbd
+            mocker.patch.object(
+                slurmdbd, "install", side_effect=SlurmOpsError("install failed")
+            )
+            mocker.patch.object(slurmdbd, "is_installed", return_value=False)
+            mock_stop = mocker.patch.object(slurmdbd.service, "stop")
+            mock_disable = mocker.patch.object(slurmdbd.service, "disable")
+
+            state = manager.run()
+
+        if leader:
+            assert len(state.deferred) == 1
+            mock_stop.assert_not_called()
+            mock_disable.assert_not_called()
+            assert state.unit_status == ops.BlockedStatus(
+                "Failed to install `slurmdbd`. See `juju debug-log` for details."
+            )
+        else:
+            mock_stop.assert_not_called()
+            mock_disable.assert_not_called()
             assert state.unit_status == ops.BlockedStatus(
                 "`slurmdbd` high-availability is not supported. Scale down application"
             )
@@ -119,7 +157,7 @@ class TestSlurmdbdCharm:
         peer_integration,
         leader,
     ) -> None:
-        """Test the `_on_config_changed` event handler."""
+        """Test `_on_config_changed` writes the `slurmdbd` configuration on the leader unit only."""
         with mock_charm(
             mock_charm.on.config_changed(),
             testing.State(leader=leader, relations={peer_integration}),
@@ -136,7 +174,7 @@ class TestSlurmdbdCharm:
             assert not slurmdbd.config.path.exists()
 
     def test_bad_configuration(self, mock_charm, peer_integration, leader) -> None:
-        """Test that a bad configuration blocks the ``_on_config_changed`` event handler."""
+        """Test `_on_config_changed` blocks when `slurmdbd-conf-parameters` fails validation."""
         state = mock_charm.run(
             mock_charm.on.config_changed(),
             testing.State(
@@ -152,52 +190,68 @@ class TestSlurmdbdCharm:
                 "See `juju debug-log` for details"
             )
 
-    def test_reconfigure(
-        self,
-        mock_charm,
-        mocker: MockerFixture,
-        peer_integration,
-        leader,
-        succeed,
+    def test_reconfigure_success(
+        self, mock_charm, mocker: MockerFixture, peer_integration, leader
     ) -> None:
-        """Test the `_reconfigure` method."""
+        """Test `_reconfigure` reconfigures the `slurmdbd` service and activates the unit."""
         slurmctld_integration = testing.Relation(
             endpoint=SLURMDBD_INTEGRATION_NAME,
             interface="slurmdbd",
-        )
-        database_integration = testing.Relation(
-            endpoint=DATABASE_INTEGRATION_NAME,
-            interface="mysql_client",
         )
 
         with mock_charm(
             mock_charm.on.config_changed(),
             testing.State(
                 leader=leader,
-                relations={peer_integration, slurmctld_integration, database_integration},
+                relations={peer_integration, slurmctld_integration, database_integration()},
             ),
         ) as manager:
             slurmdbd = manager.charm.slurmdbd
             patch_slurmdbd_active(manager, mocker)
             mocker.patch("charm.slurmdbd_ready", return_value=True)
-
             mock_reconfigure = mocker.patch.object(slurmdbd, "reconfigure")
-            if not succeed:
-                mock_reconfigure.side_effect = SlurmOpsError("reconfigure failed")
 
             state = manager.run()
 
-        if not leader:
-            mock_reconfigure.assert_not_called()
-        elif succeed:
+        if leader:
             mock_reconfigure.assert_called_once()
             assert state.unit_status == ops.ActiveStatus()
         else:
+            mock_reconfigure.assert_not_called()
+
+    def test_reconfigure_failure(
+        self, mock_charm, mocker: MockerFixture, peer_integration, leader
+    ) -> None:
+        """Test `_reconfigure` leaves the unit blocked when reconfiguring the `slurmdbd` service fails."""
+        slurmctld_integration = testing.Relation(
+            endpoint=SLURMDBD_INTEGRATION_NAME,
+            interface="slurmdbd",
+        )
+
+        with mock_charm(
+            mock_charm.on.config_changed(),
+            testing.State(
+                leader=leader,
+                relations={peer_integration, slurmctld_integration, database_integration()},
+            ),
+        ) as manager:
+            slurmdbd = manager.charm.slurmdbd
+            patch_slurmdbd_active(manager, mocker)
+            mocker.patch("charm.slurmdbd_ready", return_value=True)
+            mock_reconfigure = mocker.patch.object(
+                slurmdbd, "reconfigure", side_effect=SlurmOpsError("reconfigure failed")
+            )
+
+            state = manager.run()
+
+        if leader:
             mock_reconfigure.assert_called_once()
             assert state.unit_status == ops.BlockedStatus(
                 "Failed to apply updated `slurmdbd` configuration. "
                 "See `juju debug-log` for details"
             )
+        else:
+            mock_reconfigure.assert_not_called()
 
     def test_on_slurmctld_ready(
         self, mock_charm, mocker: MockerFixture, peer_integration, leader
@@ -224,23 +278,11 @@ class TestSlurmdbdCharm:
         )
         # Populated so that the real `slurmdbd_ready` check - rather than a mocked one -
         # gates whether the service is reconfigured.
-        database_integration = testing.Relation(
-            endpoint=DATABASE_INTEGRATION_NAME,
-            interface="mysql_client",
-            remote_app_name="mysql",
-            remote_app_data={
-                "database": SLURM_ACCT_DATABASE_NAME,
-                "endpoints": "10.0.0.1:3306",
-                "username": EXAMPLE_DATABASE_USERNAME,
-                "password": EXAMPLE_DATABASE_PASSWORD,
-            },
-        )
-
         with mock_charm(
             mock_charm.on.relation_changed(integration),
             testing.State(
                 leader=leader,
-                relations={peer_integration, integration, database_integration},
+                relations={peer_integration, integration, database_integration()},
                 secrets={auth_key_secret, jwt_key_secret},
             ),
         ) as manager:
@@ -396,15 +438,7 @@ class TestSlurmdbdCharm:
     def test_on_secret_changed_restart_failure(
         self, mock_charm, mocker: MockerFixture, peer_integration, leader, label, content, name
     ) -> None:
-        """Test `_on_secret_changed` when restarting the `slurmdbd` service fails.
-
-        Failure mode: `service.restart()` raises `SystemdError`, which is a sibling of
-        `SlurmOpsError` rather than a subclass - `SlurmManager.reconfigure` wraps it, but
-        this handler calls `restart` directly. If the handler does not catch it, the
-        exception escapes, the unit lands in Juju `error` status instead of blocked, and
-        the event is lost rather than deferred for retry. The rotated key is already on
-        disk at that point, so without a retry `slurmdbd` keeps running with the old key.
-        """
+        """Test `_on_secret_changed` defers and leaves the unit blocked when the `slurmdbd` restart fails."""
         secret = testing.Secret(label=label, tracked_content=content)
         slurmctld_integration = testing.Relation(
             endpoint=SLURMDBD_INTEGRATION_NAME, interface="slurmdbd"
@@ -475,23 +509,13 @@ class TestSlurmdbdCharm:
         slurmctld_integration = testing.Relation(
             endpoint=SLURMDBD_INTEGRATION_NAME, interface="slurmdbd"
         )
-        database_integration = testing.Relation(
-            endpoint=DATABASE_INTEGRATION_NAME,
-            interface="mysql_client",
-            remote_app_name="mysql",
-            remote_app_data={
-                "database": SLURM_ACCT_DATABASE_NAME,
-                "endpoints": endpoints,
-                "username": EXAMPLE_DATABASE_USERNAME,
-                "password": EXAMPLE_DATABASE_PASSWORD,
-            },
-        )
+        database = database_integration(endpoints)
 
         with mock_charm(
-            mock_charm.on.relation_changed(database_integration),
+            mock_charm.on.relation_changed(database),
             testing.State(
                 leader=leader,
-                relations={peer_integration, slurmctld_integration, database_integration},
+                relations={peer_integration, slurmctld_integration, database},
             ),
         ) as manager:
             slurmdbd = manager.charm.slurmdbd
@@ -526,23 +550,13 @@ class TestSlurmdbdCharm:
         slurmctld_integration = testing.Relation(
             endpoint=SLURMDBD_INTEGRATION_NAME, interface="slurmdbd"
         )
-        database_integration = testing.Relation(
-            endpoint=DATABASE_INTEGRATION_NAME,
-            interface="mysql_client",
-            remote_app_name="mysql",
-            remote_app_data={
-                "database": SLURM_ACCT_DATABASE_NAME,
-                "endpoints": "10.0.0.1:3306",
-                "username": EXAMPLE_DATABASE_USERNAME,
-                "password": EXAMPLE_DATABASE_PASSWORD,
-            },
-        )
+        database = database_integration()
 
         with mock_charm(
-            mock_charm.on.relation_changed(database_integration),
+            mock_charm.on.relation_changed(database),
             testing.State(
                 leader=leader,
-                relations={peer_integration, slurmctld_integration, database_integration},
+                relations={peer_integration, slurmctld_integration, database},
             ),
         ) as manager:
             slurmdbd = manager.charm.slurmdbd
@@ -578,23 +592,13 @@ class TestSlurmdbdCharm:
         slurmctld_integration = testing.Relation(
             endpoint=SLURMDBD_INTEGRATION_NAME, interface="slurmdbd"
         )
-        database_integration = testing.Relation(
-            endpoint=DATABASE_INTEGRATION_NAME,
-            interface="mysql_client",
-            remote_app_name="mysql",
-            remote_app_data={
-                "database": SLURM_ACCT_DATABASE_NAME,
-                "endpoints": endpoints,
-                "username": EXAMPLE_DATABASE_USERNAME,
-                "password": EXAMPLE_DATABASE_PASSWORD,
-            },
-        )
+        database = database_integration(endpoints)
 
         with mock_charm(
-            mock_charm.on.relation_changed(database_integration),
+            mock_charm.on.relation_changed(database),
             testing.State(
                 leader=leader,
-                relations={peer_integration, slurmctld_integration, database_integration},
+                relations={peer_integration, slurmctld_integration, database},
             ),
         ) as manager:
             slurmdbd = manager.charm.slurmdbd
@@ -655,12 +659,7 @@ class TestSlurmdbdCharm:
         expected,
         leader,
     ) -> None:
-        """Test the status surface evaluated by `check_slurmdbd` after every handler.
-
-        Failure mode: these statuses are what operators diagnose outages from. A
-        wrong branch here misleads operators, e.g. showing "waiting" while the
-        service is actually broken.
-        """
+        """Test `check_slurmdbd` reports blocked, waiting, or active status for each installed/joined/active combination."""
         integrations = {peer_integration}
         if joined:
             integrations |= {
